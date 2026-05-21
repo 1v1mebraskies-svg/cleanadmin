@@ -1,4 +1,5 @@
 // CodeLoot Admin — publishes to real site files via Vercel API routes
+// Includes phased save status, retry logic, and exact error reporting.
 
 const D = window.CodeLootData;
 const CMS = window.CodeLootCMS;
@@ -8,6 +9,7 @@ let gamesData = null;
 let pendingImageFile = null;
 let editorCodes = [];
 let cmsConnected = false;
+let lastSaveVersion = null;
 
 function checkAuth() {
     const auth = sessionStorage.getItem('codeloot_admin_auth');
@@ -139,8 +141,19 @@ async function loadGames() {
 function setSaveStatus(msg, isError) {
     const el = document.getElementById('save-status');
     el.hidden = !msg;
-    el.textContent = msg || '';
-    el.classList.toggle('error', !!isError);
+    el.classList.remove('error', 'syncing', 'sync-success');
+    if (isError) {
+        el.classList.add('error');
+        el.innerHTML = msg || '';
+    } else if (msg && msg.indexOf('Publishing') !== -1 || msg && msg.indexOf('Pushing') !== -1 || msg && msg.indexOf('Uploading') !== -1) {
+        el.classList.add('syncing');
+        el.innerHTML = '<span class="sync-spinner"></span> ' + (msg || '');
+    } else if (msg && msg.indexOf('verified') !== -1 || msg && msg.indexOf('Published') !== -1) {
+        el.classList.add('sync-success');
+        el.innerHTML = msg || '';
+    } else {
+        el.textContent = msg || '';
+    }
 }
 
 async function uploadImage(slug, file) {
@@ -159,20 +172,34 @@ async function uploadImage(slug, file) {
 
 async function saveGames() {
     gamesData.metadata.last_updated = new Date().toISOString();
-    const res = await CMS.cmsFetch('/api/games', {
+    setSaveStatus('Pushing to GitHub...', false);
+    var headers = { 'Content-Type': 'application/json' };
+    if (lastSaveVersion) {
+        headers['X-If-Version'] = lastSaveVersion;
+    }
+    var res = await CMS.cmsFetch('/api/games', {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: headers,
         body: JSON.stringify(gamesData, null, 2),
     });
-    const result = await res.json().catch(function () {
+    var result = await res.json().catch(function () {
         return {};
     });
     if (!res.ok || result.success === false) {
-        throw new Error(result.error || 'Save failed');
+        var error = new Error(result.message || result.error || 'Save failed (' + res.status + ')');
+        error.phase = result.phase || 'unknown';
+        error.reason = result.reason || 'unknown';
+        error.retryable = result.retryable !== false;
+        error.phases = result.phases || [];
+        throw error;
     }
     if (result.success) {
+        // Update version for conflict detection
+        if (result.version) {
+            lastSaveVersion = result.version;
+            if (gamesData) gamesData._version = result.version;
+        }
         D.clearGamesCache();
-        // Reload gamesData from CMS to ensure sync
         await loadGames();
     }
     return result;
@@ -432,25 +459,31 @@ async function handleSave(e) {
             gamesData.games.push(game);
         }
 
+        setSaveStatus('Pushing to GitHub...', false);
         const result = await publishGame(game, pendingImageFile);
         pendingImageFile = null;
 
         document.getElementById('game-modal').classList.remove('active');
         renderGamesTable(gamesData.games);
-        setSaveStatus('');
 
-        const base = CMS.getApiBase();
-        const fileList = formatPublishedFiles(result, game);
-        alert(
-            'Published to disk!\n\n' +
-            'Updated files:\n  · ' + fileList + '\n\n' +
-            'Live page: ' + base + '/games/' + game.slug + '.html\n' +
-            'Homepage: ' + base + '/index.html'
-        );
+        var verified = result && result.verified;
+        var commitShort = result && result.commit ? result.commit.substring(0, 7) : '';
+        var elapsed = result && result.elapsed_ms ? ' (' + result.elapsed_ms + 'ms)' : '';
+        var statusMsg = 'Published';
+        if (commitShort) statusMsg += ' \u00b7 commit ' + commitShort;
+        if (verified) statusMsg += ' \u00b7 verified';
+        statusMsg += elapsed;
+        if (result && result.deployment && result.deployment.state) {
+            statusMsg += ' \u00b7 deploy: ' + result.deployment.state;
+        }
+        setSaveStatus(statusMsg, false);
+        setTimeout(function () { setSaveStatus('', false); }, 8000);
     } catch (err) {
         console.error(err);
-        setSaveStatus(err.message || 'Save failed', true);
-        alert('Publish failed: ' + (err.message || 'Save failed'));
+        var errMsg = err.message || 'Save failed';
+        if (err.phase) errMsg += ' [phase: ' + err.phase + ']';
+        if (err.reason && err.reason !== 'unknown') errMsg += ' [reason: ' + err.reason + ']';
+        setSaveStatus(errMsg, true);
     } finally {
         btn.disabled = !cmsConnected;
     }
@@ -469,10 +502,17 @@ function deleteGame(id) {
         return String(g.id) !== n;
     });
 
-    saveGames().then(function () {
+    setSaveStatus('Deleting game...', false);
+    saveGames().then(function (result) {
         renderGamesTable(gamesData.games);
+        var msg = 'Game deleted';
+        if (result && result.verified) msg += ' \u00b7 verified';
+        setSaveStatus(msg, false);
+        setTimeout(function () { setSaveStatus('', false); }, 6000);
     }).catch(function (err) {
-        alert('Delete failed: ' + err.message);
+        var errMsg = 'Delete failed: ' + err.message;
+        if (err.phase) errMsg += ' [phase: ' + err.phase + ']';
+        setSaveStatus(errMsg, true);
     });
 }
 
